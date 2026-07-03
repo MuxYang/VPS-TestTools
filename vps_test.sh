@@ -361,50 +361,32 @@ run_route_test() {
         provinces=("北京" "上海" "广东" "四川")
     fi
 
-    # Create a temporary directory for background execution results
-    local tmp_dir=$(mktemp -d)
-
-    # Concurrency limit setup
-    local max_jobs=5
-    local current_jobs=0
-
-    # Launch trace tests with concurrency limit
-    for prov in "${provinces[@]}"; do
-        for node in "${route_nodes[@]}"; do
-            IFS='|' read -r n_prov n_isp n_ip <<< "$node"
-            if [[ "$n_prov" == "$prov" ]]; then
-                (
-                    if command -v nexttrace >/dev/null 2>&1; then
-                        local nt_res=$(nexttrace -q 1 -m 20 "$n_ip" 2>/dev/null)
-                        local route_type=$(parse_route "$nt_res" "$n_isp")
-                    else
-                        local route_type="${RED}未安装 nexttrace${NC}"
-                    fi
-                    echo "$route_type" > "$tmp_dir/${prov}_${n_isp}.res"
-                ) &
-
-                ((current_jobs++))
-                if [[ $current_jobs -ge $max_jobs ]]; then
-                    # Wait for one background job to finish before starting a new one
-                    wait -n 2>/dev/null
-                    ((current_jobs--))
-                fi
-            fi
-        done
-    done
-
-    # Wait for all remaining background tasks to finish
-    wait
-
-    # Print the results in order
+    # To prevent 'too many requests' from nexttrace's API provider, we will run them sequentially.
+    # We also pass `-d disable-geoip` or `-d chunzhen` to avoid rate limits since our parse logic only depends on IPs/AS.
     for prov in "${provinces[@]}"; do
         local res_ct="-"
         local res_cu="-"
         local res_cm="-"
 
-        [ -f "$tmp_dir/${prov}_电信.res" ] && res_ct=$(cat "$tmp_dir/${prov}_电信.res")
-        [ -f "$tmp_dir/${prov}_联通.res" ] && res_cu=$(cat "$tmp_dir/${prov}_联通.res")
-        [ -f "$tmp_dir/${prov}_移动.res" ] && res_cm=$(cat "$tmp_dir/${prov}_移动.res")
+        for node in "${route_nodes[@]}"; do
+            IFS='|' read -r n_prov n_isp n_ip <<< "$node"
+            if [[ "$n_prov" == "$prov" ]]; then
+                if command -v nexttrace >/dev/null 2>&1; then
+                    # Use -d disable-geoip to bypass rate limiting completely since we only need raw IPs/AS
+                    local nt_res=$(nexttrace -q 1 -m 20 -d disable-geoip "$n_ip" 2>/dev/null)
+                    local route_type=$(parse_route "$nt_res" "$n_isp")
+                else
+                    local route_type="${RED}未安装 nexttrace${NC}"
+                fi
+
+                if [[ "$n_isp" == "电信" ]]; then res_ct="$route_type"; fi
+                if [[ "$n_isp" == "联通" ]]; then res_cu="$route_type"; fi
+                if [[ "$n_isp" == "移动" ]]; then res_cm="$route_type"; fi
+
+                # Small sleep to further prevent API flooding if any other provider logic triggers
+                sleep 0.5
+            fi
+        done
 
         # Helper function to remove ANSI color codes to accurately measure length for alignment
         local plain_ct=$(echo -e "$res_ct" | sed -r "s/\x1B\[[0-9;]*[a-zA-Z]//g")
@@ -419,7 +401,6 @@ run_route_test() {
         printf "%-10s | %-${pad_ct}s | %-${pad_cu}s | %-${pad_cm}s\n" "$prov" "$res_ct" "$res_cu" "$res_cm"
     done
 
-    rm -rf "$tmp_dir"
 
     echo -e "${CYAN}==================================${NC}\n"
 }
