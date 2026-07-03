@@ -364,7 +364,11 @@ run_route_test() {
     # Create a temporary directory for background execution results
     local tmp_dir=$(mktemp -d)
 
-    # Launch concurrent trace tests
+    # Concurrency limit setup
+    local max_jobs=5
+    local current_jobs=0
+
+    # Launch trace tests with concurrency limit
     for prov in "${provinces[@]}"; do
         for node in "${route_nodes[@]}"; do
             IFS='|' read -r n_prov n_isp n_ip <<< "$node"
@@ -378,11 +382,18 @@ run_route_test() {
                     fi
                     echo "$route_type" > "$tmp_dir/${prov}_${n_isp}.res"
                 ) &
+
+                ((current_jobs++))
+                if [[ $current_jobs -ge $max_jobs ]]; then
+                    # Wait for one background job to finish before starting a new one
+                    wait -n 2>/dev/null
+                    ((current_jobs--))
+                fi
             fi
         done
     done
 
-    # Wait for all background tasks to finish
+    # Wait for all remaining background tasks to finish
     wait
 
     # Print the results in order
