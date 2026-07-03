@@ -319,24 +319,60 @@ declare -a route_nodes=(
     "新疆|移动|218.202.152.130"
 )
 
+get_max_jump_ip() {
+    local trace_output=$(echo "$1" | tr -d '\033' | sed -r 's/\[[0-9;]*m//g')
+    local max_jump=0
+    local jump_ip=""
+    local prev_ms=0
+    local current_ip=""
+
+    while IFS= read -r line; do
+        local ip=$(echo "$line" | grep -oE "^[0-9]+\s+([0-9]{1,3}\.){3}[0-9]{1,3}" | awk '{print $2}')
+        if [ -n "$ip" ]; then
+            current_ip="$ip"
+        fi
+
+        if echo "$line" | grep -q "ms"; then
+            local ms=$(echo "$line" | grep -oE "[0-9.]+ ms" | grep -oE "[0-9.]+" | head -n 1)
+            if [ -n "$ms" ] && [ -n "$current_ip" ]; then
+                local jump=$(awk "BEGIN {print $ms - $prev_ms}")
+                local is_greater=$(awk "BEGIN {if ($jump > $max_jump) print 1; else print 0}")
+                if [ "$is_greater" -eq 1 ]; then
+                    max_jump=$jump
+                    jump_ip=$current_ip
+                fi
+                prev_ms=$ms
+                current_ip=""
+            fi
+        fi
+    done <<< "$trace_output"
+
+    echo "$jump_ip"
+}
+
 parse_route() {
     local trace_output="$1"
     local isp="$2"
+    local jump_ip=$(get_max_jump_ip "$trace_output")
+    local suffix=""
+    if [ -n "$jump_ip" ]; then
+        suffix=" ($jump_ip)"
+    fi
 
     if [[ "$trace_output" == *"59.43."* ]]; then
-        echo -e "${GREEN}CN2 GIA${NC}"
+        echo -e "${GREEN}CN2 GIA${suffix}${NC}"
     elif [[ "$trace_output" == *"202.97."* ]] && [[ "$isp" == "电信" ]]; then
-        echo -e "${BLUE}163 (AS4134)${NC}"
+        echo -e "${BLUE}163 (AS4134)${suffix}${NC}"
     elif [[ "$trace_output" == *"218.105."* || "$trace_output" == *"210.51."* || "$trace_output" == *"AS9929"* ]]; then
-        echo -e "${GREEN}9929${NC}"
+        echo -e "${GREEN}9929${suffix}${NC}"
     elif [[ "$trace_output" == *"219.158."* ]] && [[ "$isp" == "联通" ]]; then
-        echo -e "${BLUE}169 (AS4837)${NC}"
+        echo -e "${BLUE}169 (AS4837)${suffix}${NC}"
     elif [[ "$trace_output" == *"58.32.11."* || "$trace_output" == *"AS58453"* ]]; then
-        echo -e "${GREEN}CMIN2${NC}"
+        echo -e "${GREEN}CMIN2${suffix}${NC}"
     elif [[ "$trace_output" == *"221.183."* || "$trace_output" == *"221.176."* || "$trace_output" == *"AS9808"* ]] && [[ "$isp" == "移动" ]]; then
-        echo -e "${BLUE}CMCC (AS9808)${NC}"
+        echo -e "${BLUE}CMCC (AS9808)${suffix}${NC}"
     else
-        echo -e "${YELLOW}普通线路${NC}"
+        echo -e "${YELLOW}普通线路${suffix}${NC}"
     fi
 }
 
@@ -351,8 +387,9 @@ run_route_test() {
 
     echo -e "\n正在测试回程路由，请耐心等待...\n"
 
-    printf "%-10s | %-18s | %-18s | %-18s\n" "省份" "电信线路" "联通线路" "移动线路"
-    echo "----------------------------------------------------------------------"
+    # 扩大列宽以容纳 IP 信息，并增加表头中文字符间距
+    printf "%-12s | %-28s | %-28s | %-28s\n" "省 份" "电 信 线 路" "联 通 线 路" "移 动 线 路"
+    echo "----------------------------------------------------------------------------------------------------"
 
     local provinces=()
     if [ "$route_mode" == "2" ]; then
@@ -361,8 +398,7 @@ run_route_test() {
         provinces=("北京" "上海" "广东" "四川")
     fi
 
-    # To prevent 'too many requests' from nexttrace's API provider, we will run them sequentially.
-    # We also pass `-d disable-geoip` or `-d chunzhen` to avoid rate limits since our parse logic only depends on IPs/AS.
+    # 使用顺序执行(流式)，避免太多并发请求触发 nexttrace API 的 limit
     for prov in "${provinces[@]}"; do
         local res_ct="-"
         local res_cu="-"
@@ -372,8 +408,15 @@ run_route_test() {
             IFS='|' read -r n_prov n_isp n_ip <<< "$node"
             if [[ "$n_prov" == "$prov" ]]; then
                 if command -v nexttrace >/dev/null 2>&1; then
-                    # Use -d disable-geoip to bypass rate limiting completely since we only need raw IPs/AS
-                    local nt_res=$(nexttrace -q 1 -m 20 -d disable-geoip "$n_ip" 2>/dev/null)
+                    # 默认使用高质量 API
+                    local nt_res=$(nexttrace -q 1 -m 20 "$n_ip" 2>/dev/null)
+
+                    # 检查是否遇到了速率限制 (Too Many Requests / block / failed)
+                    if echo "$nt_res" | grep -qiE "too many requests|rate limit|api limits"; then
+                        # 降级：彻底禁用 GeoIP API 以保证提取原始 IP 进行正则判断
+                        nt_res=$(nexttrace -q 1 -m 20 -d disable-geoip "$n_ip" 2>/dev/null)
+                    fi
+
                     local route_type=$(parse_route "$nt_res" "$n_isp")
                 else
                     local route_type="${RED}未安装 nexttrace${NC}"
@@ -383,8 +426,8 @@ run_route_test() {
                 if [[ "$n_isp" == "联通" ]]; then res_cu="$route_type"; fi
                 if [[ "$n_isp" == "移动" ]]; then res_cm="$route_type"; fi
 
-                # Small sleep to further prevent API flooding if any other provider logic triggers
-                sleep 0.5
+                # 睡眠 1 秒以避免触发默认 API 的并发请求限制
+                sleep 1
             fi
         done
 
@@ -393,12 +436,15 @@ run_route_test() {
         local plain_cu=$(echo -e "$res_cu" | sed -r "s/\x1B\[[0-9;]*[a-zA-Z]//g")
         local plain_cm=$(echo -e "$res_cm" | sed -r "s/\x1B\[[0-9;]*[a-zA-Z]//g")
 
-        # Calculate padding considering ANSI codes length
-        local pad_ct=$(( 18 + ${#res_ct} - ${#plain_ct} ))
-        local pad_cu=$(( 18 + ${#res_cu} - ${#plain_cu} ))
-        local pad_cm=$(( 18 + ${#res_cm} - ${#plain_cm} ))
+        # 基础列宽放大到 28
+        local pad_ct=$(( 28 + ${#res_ct} - ${#plain_ct} ))
+        local pad_cu=$(( 28 + ${#res_cu} - ${#plain_cu} ))
+        local pad_cm=$(( 28 + ${#res_cm} - ${#plain_cm} ))
 
-        printf "%-10s | %-${pad_ct}s | %-${pad_cu}s | %-${pad_cm}s\n" "$prov" "$res_ct" "$res_cu" "$res_cm"
+        # 为省份名增加空格以对齐表头 (例如: "北 京")
+        local prov_formatted=$(echo "$prov" | sed 's/./& /g' | sed 's/ $//')
+
+        printf "%-12s | %-${pad_ct}s | %-${pad_cu}s | %-${pad_cm}s\n" "$prov_formatted" "$res_ct" "$res_cu" "$res_cm"
     done
 
 
@@ -422,8 +468,11 @@ declare -a speedtest_nodes=(
 run_speed_test() {
     echo -e "${CYAN}========== 国内节点测速 (Speedtest) ==========${NC}"
 
-    # Removing dead code options that weren't feasible to easily implement with ookla cli without breaking JSON.
-    echo -e "  [正在使用标准模式执行完整网络测速...]"
+    echo -e "请选择测速模式："
+    echo -e "  [1] 标准模式 (完整测试上传下载，较耗时且耗流) (默认)"
+    echo -e "  [2] 限流模式 (每个节点仅测速约 10 秒即强制终止以节省流量)"
+    read -p "请输入模式编号 [1-2]: " st_mode
+    st_mode=${st_mode:-1}
 
     if ! command -v speedtest >/dev/null 2>&1 || ! speedtest -V | grep -q 'Ookla'; then
         echo -e "${RED}未找到官方 Ookla Speedtest CLI，请先执行完整安装！${NC}"
@@ -447,40 +496,58 @@ run_speed_test() {
         local dl_res="-"
         local ul_res="-"
 
-        local st_cmd="speedtest -s $sid -f json"
+        # speedtest-cli json 格式在 timeout 时可能被截断导致解析失败，因此如果是模式2我们使用文本解析
+        if [ "$st_mode" == "2" ]; then
+            # 使用 timeout 强行截断，由于截断破坏 json，使用普通格式解析输出
+            local st_cmd="timeout 12 speedtest -s $sid"
+            local st_output=$($st_cmd 2>/dev/null)
 
-        # Ookla doesn't natively support duration/data limits via CLI in a way that preserves JSON output
-        # So we use standard tests.
-        # Note: If Chinese nodes frequently return "Configuration - No servers defined" on foreign VPS,
-        # it is often due to ISP blocks or server retirement. We will try up to 2 times.
-        local st_output=$($st_cmd 2>/dev/null)
-
-        # Run speedtest in background for concurrent routing test equivalent... wait
-        if ! echo "$st_output" | jq -e . >/dev/null 2>&1; then
-            st_output=$($st_cmd 2>/dev/null)
-        fi
-
-        if [ -n "$st_output" ] && echo "$st_output" | jq -e . >/dev/null 2>&1; then
-            # Check for NoServersException which is an error output embedded in JSON array format sometimes
-            if echo "$st_output" | grep -q "NoServersException" || echo "$st_output" | grep -q "error"; then
-                ping_res="Offline"
+            if echo "$st_output" | grep -qi "Latency:"; then
+                ping_res=$(echo "$st_output" | grep -oE "Latency:\s+[0-9.]+" | awk '{print $2}')
             else
-                ping_res=$(echo "$st_output" | jq -r '.ping.latency' | awk '{printf "%.2f", $1}')
+                ping_res="Failed/TMO"
+            fi
 
-                local dl_bytes=$(echo "$st_output" | jq -r '.download.bandwidth')
-                if [ "$dl_bytes" != "null" ]; then
-                    dl_res=$(awk -v b="$dl_bytes" 'BEGIN{printf "%.2f Mbps", (b*8)/1000000}')
-                fi
+            if echo "$st_output" | grep -qi "Download:"; then
+                dl_res=$(echo "$st_output" | grep -oE "Download:\s+[0-9.]+\s+Mbps" | awk '{print $2 " Mbps"}')
+            else
+                dl_res="Skipped"
+            fi
 
-                local ul_bytes=$(echo "$st_output" | jq -r '.upload.bandwidth')
-                if [ "$ul_bytes" != "null" ]; then
-                    ul_res=$(awk -v b="$ul_bytes" 'BEGIN{printf "%.2f Mbps", (b*8)/1000000}')
-                fi
+            if echo "$st_output" | grep -qi "Upload:"; then
+                ul_res=$(echo "$st_output" | grep -oE "Upload:\s+[0-9.]+\s+Mbps" | awk '{print $2 " Mbps"}')
+            else
+                ul_res="Skipped"
             fi
         else
-             ping_res="Offline/Failed"
-             dl_res="-"
-             ul_res="-"
+            local st_cmd="speedtest -s $sid -f json"
+            local st_output=$($st_cmd 2>/dev/null)
+
+            if ! echo "$st_output" | jq -e . >/dev/null 2>&1; then
+                st_output=$($st_cmd 2>/dev/null)
+            fi
+
+            if [ -n "$st_output" ] && echo "$st_output" | jq -e . >/dev/null 2>&1; then
+                if echo "$st_output" | grep -q "NoServersException" || echo "$st_output" | grep -q "error"; then
+                    ping_res="Offline"
+                else
+                    ping_res=$(echo "$st_output" | jq -r '.ping.latency' | awk '{printf "%.2f", $1}')
+
+                    local dl_bytes=$(echo "$st_output" | jq -r '.download.bandwidth')
+                    if [ "$dl_bytes" != "null" ]; then
+                        dl_res=$(awk -v b="$dl_bytes" 'BEGIN{printf "%.2f Mbps", (b*8)/1000000}')
+                    fi
+
+                    local ul_bytes=$(echo "$st_output" | jq -r '.upload.bandwidth')
+                    if [ "$ul_bytes" != "null" ]; then
+                        ul_res=$(awk -v b="$ul_bytes" 'BEGIN{printf "%.2f Mbps", (b*8)/1000000}')
+                    fi
+                fi
+            else
+                 ping_res="Offline/Failed"
+                 dl_res="-"
+                 ul_res="-"
+            fi
         fi
 
         printf "%-25s | %-12s | %-12s | %-12s\n" "$sname" "$ping_res" "$dl_res" "$ul_res"
