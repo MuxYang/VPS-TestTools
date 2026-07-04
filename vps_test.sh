@@ -359,16 +359,17 @@ parse_route() {
         suffix=" ($jump_ip)"
     fi
 
+    # 严格判断线路优先级，防止同网关走到不同省份由于缺乏特定节点而降级
     if [[ "$trace_output" == *"59.43."* ]]; then
         echo -e "${GREEN}CN2 GIA${suffix}${NC}"
+    elif [[ "$trace_output" == *"218.105."* || "$trace_output" == *"210.51."* || "$trace_output" == *"AS9929"* || "$trace_output" == *"100.122."* || "$jump_ip" == *"162.219."* ]]; then
+        echo -e "${GREEN}9929${suffix}${NC}"
+    elif [[ "$trace_output" == *"58.32.11."* || "$trace_output" == *"AS58453"* || "$trace_output" == *"223.118."* || "$trace_output" == *"223.119."* || "$trace_output" == *"223.120."* ]]; then
+        echo -e "${GREEN}CMIN2${suffix}${NC}"
     elif [[ "$trace_output" == *"202.97."* ]] && [[ "$isp" == "电信" ]]; then
         echo -e "${BLUE}163 (AS4134)${suffix}${NC}"
-    elif [[ "$trace_output" == *"218.105."* || "$trace_output" == *"210.51."* || "$trace_output" == *"AS9929"* ]]; then
-        echo -e "${GREEN}9929${suffix}${NC}"
     elif [[ "$trace_output" == *"219.158."* ]] && [[ "$isp" == "联通" ]]; then
         echo -e "${BLUE}169 (AS4837)${suffix}${NC}"
-    elif [[ "$trace_output" == *"58.32.11."* || "$trace_output" == *"AS58453"* ]]; then
-        echo -e "${GREEN}CMIN2${suffix}${NC}"
     elif [[ "$trace_output" == *"221.183."* || "$trace_output" == *"221.176."* || "$trace_output" == *"AS9808"* ]] && [[ "$isp" == "移动" ]]; then
         echo -e "${BLUE}CMCC (AS9808)${suffix}${NC}"
     else
